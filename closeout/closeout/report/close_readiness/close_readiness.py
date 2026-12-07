@@ -1,3 +1,5 @@
+import json
+
 import frappe
 from frappe import _
 from frappe.query_builder.functions import Count, Max, Sum
@@ -66,17 +68,31 @@ def get_columns():
 			"options": "currency",
 			"width": 130,
 		},
+		{"fieldname": "view", "label": _("View"), "fieldtype": "Data", "width": 70, "align": "left"},
 		{"fieldname": "hint", "label": _("What to do"), "fieldtype": "Data", "width": 820, "align": "left"},
 	]
 
 
-def _row(check, ok, count=0, amount=0.0, hint="", currency=None):
+# A "View" link opens a list of at most this many assets; longer lists would not fit in a route.
+MAX_LINKED_NAMES = 200
+
+
+def _view(doctype, filters=None, name=None):
+	"""What the View link opens: one document, or a list with the same filters the check counted with.
+
+	Stored on the row as JSON; the report script turns it into a link. Only failing rows carry it.
+	"""
+	return json.dumps({"doctype": doctype, "filters": filters or {}, "name": name}, default=str)
+
+
+def _row(check, ok, count=0, amount=0.0, hint="", currency=None, view=None):
 	return {
 		"check": check,
 		"status": "Pass" if ok else "Fail",
 		"count": count,
 		"amount": flt(amount),
 		"hint": "" if ok else hint,
+		"view": "" if ok else (view or ""),
 		"currency": currency,
 	}
 
@@ -113,6 +129,10 @@ def check_drafts(company, start, end):
 				count == 0,
 				count=count,
 				hint=_("Submit or delete these drafts before closing."),
+				view=_view(
+					doctype,
+					{"docstatus": 0, "company": company, date_field: ["Between", [start, end]]},
+				),
 			)
 		)
 	return out
@@ -121,20 +141,19 @@ def check_drafts(company, start, end):
 def check_unreconciled_bank(company, start, end):
 	if not frappe.db.exists("DocType", "Bank Transaction"):
 		return None
-	count = frappe.db.count(
-		"Bank Transaction",
-		{
-			"docstatus": 1,
-			"company": company,
-			"status": ("in", ["Pending", "Unreconciled"]),
-			"date": ("between", [start, end]),
-		},
-	)
+	filters = {
+		"docstatus": 1,
+		"company": company,
+		"status": ("in", ["Pending", "Unreconciled"]),
+		"date": ("between", [start, end]),
+	}
+	count = frappe.db.count("Bank Transaction", filters)
 	return _row(
 		_("All bank transactions reconciled"),
 		count == 0,
 		count=count,
 		hint=_("Reconcile these in the Bank Reconciliation Tool."),
+		view=_view("Bank Transaction", filters),
 	)
 
 
@@ -157,6 +176,15 @@ def check_unallocated_payments(company, start, end):
 		count=count,
 		amount=amount,
 		hint=_("Allocate these payments to invoices, or confirm they are real advances."),
+		view=_view(
+			"Payment Entry",
+			{
+				"docstatus": 1,
+				"company": company,
+				"unallocated_amount": (">", 0),
+				"posting_date": ("between", [start, end]),
+			},
+		),
 	)
 
 
@@ -220,6 +248,7 @@ def check_stock_closing_entry(company, end):
 			False,
 			count=1,
 			hint=_("{0} is {1}. Wait for it, or fix it if it failed.").format(entry.name, entry.status),
+			view=_view("Stock Closing Entry", name=entry.name),
 		)
 
 	sle = frappe.qb.DocType("Stock Ledger Entry")
@@ -234,6 +263,7 @@ def check_stock_closing_entry(company, end):
 			False,
 			count=1,
 			hint=_("Stock moved after {0} was made. Regenerate it.").format(entry.name),
+			view=_view("Stock Closing Entry", name=entry.name),
 		)
 	if failed:
 		return _row(
@@ -243,6 +273,7 @@ def check_stock_closing_entry(company, end):
 			hint=_(
 				"{0} earlier Stock Closing Entries failed. Cancel them so they are not used as an opening balance."
 			).format(failed),
+			view=_view("Stock Closing Entry", {"company": company, "status": "Failed", "docstatus": 1}),
 		)
 	return _row(label, True)
 
@@ -277,7 +308,7 @@ def check_background_jobs(company, end):
 		if not frappe.db.exists("DocType", doctype):
 			continue
 		count = frappe.db.count(doctype, filters)
-		out.append(_row(label, count == 0, count=count, hint=hint))
+		out.append(_row(label, count == 0, count=count, hint=hint, view=_view(doctype, filters)))
 
 	if frappe.db.exists("DocType", "Process Period Closing Voucher"):
 		ppcv = frappe.qb.DocType("Process Period Closing Voucher")
@@ -322,24 +353,34 @@ def check_unposted_depreciation(company, end):
 
 	ads = frappe.qb.DocType("Asset Depreciation Schedule")
 	ds = frappe.qb.DocType("Depreciation Schedule")
-	count, amount = (
-		frappe.qb.from_(ads)
-		.join(asset)
-		.on(ads.asset == asset.name)
-		.join(ds)
-		.on(ds.parent == ads.name)
-		.select(Count(ds.name), Sum(ds.depreciation_amount))
-		.where(
-			(asset.company == company)
-			& (asset.calculate_depreciation == 1)
-			& (asset.docstatus == 1)
-			& (ads.docstatus == 1)
-			& (asset.status.isin(DEPRECIABLE_ASSET_STATUSES))
-			& (ds.schedule_date <= end)
-			& (ds.journal_entry.isnull() | (ds.journal_entry == ""))
+	unposted = (
+		(asset.company == company)
+		& (asset.calculate_depreciation == 1)
+		& (asset.docstatus == 1)
+		& (ads.docstatus == 1)
+		& (asset.status.isin(DEPRECIABLE_ASSET_STATUSES))
+		& (ds.schedule_date <= end)
+		& (ds.journal_entry.isnull() | (ds.journal_entry == ""))
+	)
+
+	def _unposted(*columns):
+		return (
+			frappe.qb.from_(ads)
+			.join(asset)
+			.on(ads.asset == asset.name)
+			.join(ds)
+			.on(ds.parent == ads.name)
+			.select(*columns)
+			.where(unposted)
 		)
-	).run()[0]
+
+	count, amount = _unposted(Count(ds.name), Sum(ds.depreciation_amount)).run()[0]
 	count, amount = int(count or 0), flt(amount)
+	assets = (
+		[r[0] for r in _unposted(asset.name).distinct().orderby(asset.name).limit(MAX_LINKED_NAMES).run()]
+		if count
+		else []
+	)
 
 	automatic = frappe.get_single_value("Accounts Settings", "book_asset_depreciation_entry_automatically")
 	hint = _(
@@ -353,6 +394,7 @@ def check_unposted_depreciation(company, end):
 		count=count,
 		amount=amount,
 		hint=hint,
+		view=_view("Asset", {"name": ("in", assets)}) if assets else None,
 	)
 
 
@@ -450,6 +492,14 @@ def check_exchange_revaluation(company, end):
 		)
 	).run()
 	pending = draft_err + len(draft_jvs)
+	if draft_err:
+		pending_view = _view(
+			"Exchange Rate Revaluation",
+			{"company": company, "docstatus": 0, "posting_date": ("<=", end)},
+		)
+	else:
+		jv_names = sorted(r[0] for r in draft_jvs)[:MAX_LINKED_NAMES]
+		pending_view = _view("Journal Entry", {"name": ("in", jv_names)}) if jv_names else None
 	if balances or pending or frappe.db.exists("Exchange Rate Revaluation", {"company": company}):
 		out.append(
 			_row(
@@ -459,6 +509,7 @@ def check_exchange_revaluation(company, end):
 				hint=_(
 					"Revaluation or its journals still in Draft, so nothing is posted. Submit them, or tick Submit ERR Journals? on the Company."
 				),
+				view=pending_view,
 			)
 		)
 	return out

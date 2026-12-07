@@ -1,3 +1,4 @@
+import json
 from unittest.mock import patch
 
 import frappe
@@ -16,6 +17,14 @@ PCV_FILTERS = {
 
 def _total(data):
 	return next(d for d in data if str(d.get("account", "")).strip("'") == "Total")
+
+
+def _opened(row):
+	"""Names a row's View link would show: the stored filters, applied the way the list view applies them."""
+	view = json.loads(row["view"])
+	if view["name"]:
+		return [view["name"]]
+	return frappe.get_all(view["doctype"], filters=view["filters"], pluck="name", limit_page_length=0)
 
 
 class TestCloseout(IntegrationTestCase):
@@ -67,6 +76,28 @@ class TestCloseout(IntegrationTestCase):
 		_cols, rows, *_rest = readiness({"company": COMPANY, "fiscal_year": "2026-2027"})
 		draft = next(r for r in rows if r["check"] == "No draft Journal Entry")
 		self.assertEqual((draft["status"], draft["count"]), ("Fail", 1))
+		# the View link opens exactly the drafts that were counted
+		self.assertEqual(_opened(draft), [je.name])
+
+	def test_passing_rows_have_no_view_link(self):
+		_cols, rows, *_rest = readiness({"company": COMPANY, "fiscal_year": "2026-2027"})
+		for row in rows:
+			if row["status"] == "Pass":
+				self.assertEqual(row["view"], "", row["check"])
+
+	def test_view_link_matches_the_count_for_unallocated_payments(self):
+		pe = frappe.new_doc("Payment Entry")
+		pe.update(
+			{"company": COMPANY, "docstatus": 1, "posting_date": "2026-06-01", "unallocated_amount": 25}
+		)
+		pe.name = frappe.generate_hash(length=12)
+		pe.flags.name_set = True
+		pe.db_insert()
+		self.addCleanup(frappe.db.delete, "Payment Entry", {"name": pe.name})
+		_cols, rows, *_rest = readiness({"company": COMPANY, "fiscal_year": "2026-2027"})
+		row = next(r for r in rows if r["check"] == "No unallocated payments")
+		self.assertEqual((row["status"], row["count"]), ("Fail", 1))
+		self.assertEqual(_opened(row), [pe.name])
 
 
 class TestPartialPeriodClosing(IntegrationTestCase):
@@ -280,9 +311,10 @@ class TestBackgroundAndStockChecks(IntegrationTestCase):
 			self.assertEqual((rows[label]["status"], rows[label]["count"]), ("Pass", 0), label)
 
 	def test_failed_repost_item_valuation_is_flagged(self):
-		self._insert("Repost Item Valuation", status="Failed", posting_date="2026-06-01")
+		riv = self._insert("Repost Item Valuation", status="Failed", posting_date="2026-06-01")
 		row = self._rows()["No pending or failed Repost Item Valuation"]
 		self.assertEqual((row["status"], row["count"]), ("Fail", 1))
+		self.assertEqual(_opened(row), [riv.name])
 
 	def test_repost_after_year_end_is_ignored(self):
 		self._insert("Repost Item Valuation", status="Queued", posting_date="2027-06-01")
@@ -325,10 +357,14 @@ class TestBackgroundAndStockChecks(IntegrationTestCase):
 
 	def test_unfinished_stock_closing_entry_fails(self):
 		self._with_stock()
-		self._insert("Stock Closing Entry", status="In Progress", to_date=self.END, from_date="2026-04-01")
+		entry = self._insert(
+			"Stock Closing Entry", status="In Progress", to_date=self.END, from_date="2026-04-01"
+		)
 		row = self._rows()["Stock Closing Entry is completed and up to date"]
 		self.assertEqual(row["status"], "Fail")
 		self.assertIn("In Progress", row["hint"])
+		# the one entry the hint talks about
+		self.assertEqual(_opened(row), [entry.name])
 
 	def test_completed_stock_closing_entry_passes(self):
 		self._with_stock()
@@ -425,9 +461,13 @@ class TestDepreciationAndRevaluationChecks(IntegrationTestCase):
 		self.assertNotIn(self.DEPRECIATION, self._rows())
 
 	def test_unposted_depreciation_is_flagged(self):
-		self._schedule(self._asset(), [("2026-09-30", 100, None), ("2027-03-31", 50, None)])
+		asset = self._asset()
+		self._schedule(asset, [("2026-09-30", 100, None), ("2027-03-31", 50, None)])
+		# a second asset with everything booked must not be linked
+		self._schedule(self._asset(), [("2026-09-30", 100, "ACC-JV-0001")])
 		row = self._rows()[self.DEPRECIATION]
 		self.assertEqual((row["status"], row["count"], row["amount"]), ("Fail", 2, 150))
+		self.assertEqual(_opened(row), [asset.name])
 
 	def test_posted_depreciation_passes(self):
 		self._schedule(self._asset(), [("2026-09-30", 100, "ACC-JV-0001")])
@@ -508,10 +548,13 @@ class TestDepreciationAndRevaluationChecks(IntegrationTestCase):
 			self.assertNotIn(label, rows)
 
 	def test_draft_revaluation_is_flagged(self):
-		self._insert("Exchange Rate Revaluation", company=COMPANY, docstatus=0, posting_date="2027-03-31")
+		err = self._insert(
+			"Exchange Rate Revaluation", company=COMPANY, docstatus=0, posting_date="2027-03-31"
+		)
 		with patch(PATCH_BALANCES, return_value=[]):
 			row = self._rows()[self.NO_DRAFT]
 		self.assertEqual((row["status"], row["count"]), ("Fail", 1))
+		self.assertEqual(_opened(row), [err.name])
 
 	def test_draft_revaluation_journal_is_flagged(self):
 		je = self._insert(
@@ -532,3 +575,6 @@ class TestDepreciationAndRevaluationChecks(IntegrationTestCase):
 		with patch(PATCH_BALANCES, return_value=[]):
 			row = self._rows()[self.NO_DRAFT]
 		self.assertEqual((row["status"], row["count"]), ("Fail", 1))
+		# no draft revaluation here, so the link opens the draft journal itself
+		self.assertEqual(json.loads(row["view"])["doctype"], "Journal Entry")
+		self.assertEqual(_opened(row), [je.name])
