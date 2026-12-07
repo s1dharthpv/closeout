@@ -33,6 +33,8 @@ A pass or fail checklist for one company and fiscal year. Each failing check sho
 
 A check that does not apply to your company is not shown, for example the stock check without perpetual inventory.
 
+**View.** Where a check can point at the documents behind it, the failing row has a **View** link. It opens the standard list with the same filters the check counted with (draft documents, bank transactions, unallocated payments, pending repost jobs, failed Stock Closing Entries, draft revaluations), or the one document the hint names (the unfinished or outdated Stock Closing Entry). For depreciation it opens the assets that still have unbooked rows, and for a revaluation journal left in Draft it opens that journal. Checks that are about the ledger as a whole, such as an imbalance, a stale exchange rate or a missing Period Closing Voucher, have no View link.
+
 ## Closeout Trial Balance
 
 The standard Trial Balance plus one extra row, **Unclosed prior-year P&L (virtual)**, for companies that do not post a Period Closing Voucher every year. The row carries the profit of earlier fiscal years that no voucher has closed, so the opening and closing totals balance.
@@ -64,6 +66,7 @@ bench --site your-site install-app closeout
 - Revaluation was tested on a bank account in a foreign currency. Receivable and payable accounts with party level balances, several finance books, and a base currency other than INR have not been tested.
 - The virtual Trial Balance row is in the company currency. Presentation currency is not applied to it.
 - The cost center, project and finance book filters are applied to the virtual row. Accounting dimensions other than cost center and project are not, so the report can be out of balance when one of those is used. Check the result against the General Ledger.
+- A View link for depreciation or draft journals lists at most 200 assets or journals. The count in the row is always the full number.
 - The checklist does not cover deferred revenue and expense, or accounting dimension gaps.
 - Reports do not apply per-user company permissions. Control access with roles.
 - Tested on a small demo company. Try it on a copy of your data first.
